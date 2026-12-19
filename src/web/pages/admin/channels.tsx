@@ -14,7 +14,7 @@ import { Empty, Field, PageHeader, SimpleSelect } from "@/components/common";
 import { api } from "@/lib/api";
 import { useAsync } from "@/lib/use-async";
 
-interface Driver { id: string; name: string; watch?: boolean; fields: { key: string; label: string; type?: string; options?: { value: string; label: string }[]; placeholder?: string; help?: string }[] }
+interface Driver { id: string; name: string; watch?: boolean; notify?: boolean; fields: { key: string; label: string; type?: string; options?: { value: string; label: string }[]; placeholder?: string; help?: string }[] }
 interface Channel { id?: number; name: string; driver: string; config: Record<string, string>; enabled: number | boolean; sort: number }
 
 export default function ChannelsPage() {
@@ -44,7 +44,7 @@ export default function ChannelsPage() {
           <TableBody>
             {data?.map((c) => {
               const notify = `${location.origin}/api/pay/notify/${c.id}`;
-              const watching = drivers?.find((d) => d.id === c.driver)?.watch;
+              const watching = drivers?.find((d) => d.id === c.driver)?.watch && !drivers?.find((d) => d.id === c.driver)?.notify;
               return (
                 <TableRow key={c.id}>
                   <TableCell className="font-medium">{c.name}</TableCell>
