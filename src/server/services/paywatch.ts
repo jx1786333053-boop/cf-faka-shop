@@ -21,8 +21,12 @@ export async function watchPayments(platform: Platform, origin = "", opts: { cha
   const channels = await db.all<any>(
     opts.channelId
       ? `SELECT * FROM payment_channels WHERE id=?`
-      : `SELECT * FROM payment_channels WHERE id IN (SELECT DISTINCT channel_id FROM chain_payments WHERE status IN ('pending','expired') AND expires_at > ?)`,
-    opts.channelId ? [opts.channelId] : [now() - 60 * 60_000],
+      : // 链上待确认占用的通道 + 有待支付订单的通道（微信等主动查单兜底）
+        `SELECT * FROM payment_channels WHERE enabled=1 AND (
+           id IN (SELECT DISTINCT channel_id FROM chain_payments WHERE status IN ('pending','expired') AND expires_at > ?)
+           OR id IN (SELECT DISTINCT channel_id FROM orders WHERE status='pending' AND channel_id IS NOT NULL AND created_at > ?)
+         )`,
+    opts.channelId ? [opts.channelId] : [now() - 60 * 60_000, now() - 2 * 3600_000],
   );
   let total = 0;
   for (const ch of channels) {
