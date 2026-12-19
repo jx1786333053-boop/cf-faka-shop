@@ -78,13 +78,13 @@ app.all("*", (c) => (c.env as Env).ASSETS.fetch(c.req.raw));
 
 export default {
   async fetch(req, env, ctx) { if (new URL(req.url).pathname === "/__health") return new Response("ok"); try { return await app.fetch(req, env, ctx); } catch (e) { return new Response(String((e as any)?.stack || e), { status: 500 }); } },
-  async scheduled(_event, env, ctx) {
+  async scheduled(_event, env, ctx) { const startedAt = Date.now();
     const platform = makePlatform(env, ctx);
     await ensureSchema(platform.db, env.DB);
     await watchPayments(platform).catch((e) => console.error(e));
     await expireOrders(platform.db);
     await cleanupRateLimits(platform.db);
     await processUpstreamQueue(platform);
-    await syncDueSources(platform);
+    await syncDueSources(platform); const waitMs = 30000 - (Date.now() - startedAt); if (waitMs > 0) { await new Promise((r) => setTimeout(r, waitMs)); await syncDueSources(platform); }
   },
 } satisfies ExportedHandler<Env>;

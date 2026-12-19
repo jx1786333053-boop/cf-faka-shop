@@ -32,22 +32,22 @@ export async function syncSource(platform: Platform, src: SourceRow) {
     throw e;
   }
   const byRef = new Map(items.map((i) => [i.ref, i]));
-  const binds = await db.all<any>(`SELECT * FROM upstream_bindings WHERE source_id=?`, [src.id]);
+  const binds = await db.all<any>(`SELECT b.*, COALESCE(o.price,p.price) AS cur_price FROM upstream_bindings b LEFT JOIN products p ON p.id=b.product_id LEFT JOIN product_options o ON o.id=b.option_id WHERE b.source_id=?`, [src.id]);
   const stmts: { sql: string; params: any[] }[] = [];
   let missing = 0;
   for (const b of binds) {
     const it = byRef.get(b.ref);
     if (!it) {
-      missing++;
+      missing++; if (b.available !== 0 || b.stock !== 0)
       stmts.push({ sql: `UPDATE upstream_bindings SET available=0, stock=0, updated_at=? WHERE id=?`, params: [now(), b.id] });
       continue;
     }
-    stmts.push({
+    const meta = JSON.stringify(it.meta); const available = it.available ? 1 : 0; if (b.name !== it.name || b.cost !== it.cost || b.stock !== it.stock || b.available !== available || b.meta !== meta) stmts.push({
       sql: `UPDATE upstream_bindings SET name=?, cost=?, stock=?, available=?, meta=?, updated_at=? WHERE id=?`,
-      params: [it.name, it.cost, it.stock, it.available ? 1 : 0, JSON.stringify(it.meta), now(), b.id],
+      params: [it.name, it.cost, it.stock, available, meta, now(), b.id],
     });
     if (b.auto_price && it.cost > 0) {
-      const price = markupPrice(src, it.cost);
+      const price = markupPrice(src, it.cost); if (b.cur_price !== price)
       stmts.push(
         b.option_id
           ? { sql: `UPDATE product_options SET price=? WHERE id=?`, params: [price, b.option_id] }
@@ -61,16 +61,16 @@ export async function syncSource(platform: Platform, src: SourceRow) {
     balance = (await adapterFor(src).test()).balance;
   } catch {}
   await db.run(`UPDATE upstream_sources SET last_sync_at=?, last_error='', balance=? WHERE id=?`, [now(), balance, src.id]);
-  return { items: items.length, bindings: binds.length, missing };
+  return { items: items.length, bindings: binds.length, missing, changed: stmts.length };
 }
 
-/** 定时任务：每次同步一个最久未同步的货源（避免单次请求太多外部调用） */
-export async function syncDueSources(platform: Platform, intervalMs = 10 * 60_000) {
-  const src = await platform.db.first<SourceRow>(
-    `SELECT * FROM upstream_sources WHERE enabled=1 AND (last_sync_at IS NULL OR last_sync_at < ?) ORDER BY COALESCE(last_sync_at, 0) LIMIT 1`,
-    [now() - intervalMs],
+/** 定时任务：同步所有到期货源（默认 25 秒阈值，配合每分钟 cron 内两次调用实现约 30 秒同步） */
+export async function syncDueSources(platform: Platform, intervalMs = 25_000) {
+  const cutoff = now() - intervalMs; const due = await platform.db.all<SourceRow>(
+    `SELECT * FROM upstream_sources WHERE enabled=1 AND (last_sync_at IS NULL OR last_sync_at<?) ORDER BY COALESCE(last_sync_at,0)`,
+    [cutoff],
   );
-  if (src) await syncSource(platform, src).catch((e) => console.error("sync source failed", src.name, e?.message));
+  for (const src of due) { const claim = await platform.db.run(`UPDATE upstream_sources SET last_sync_at=? WHERE id=? AND enabled=1 AND (last_sync_at IS NULL OR last_sync_at<?)`, [now(), src.id, cutoff]); if (!claim.changes) continue; await syncSource(platform, src).catch((e) => console.error("sync source failed", src.name, e?.message)); }
 }
 
 /**

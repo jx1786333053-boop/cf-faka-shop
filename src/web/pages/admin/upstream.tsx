@@ -85,7 +85,7 @@ export default function UpstreamPage() {
       <Alert className="mb-4">
         <AlertDescription>
           使用方式：① 添加货源并测试连接 ② 点「浏览商品」一键导入，或在「商品管理 → 规格与货源」把已有商品、规格绑定到一个或多个货源。
-          采购从你在上游的账户余额扣款；同一商品绑定多个货源时按优先级采购，失败自动切换下一个。进价和库存每 10 分钟自动同步一次。
+          采购从你在上游的账户余额扣款；同一商品绑定多个货源时按优先级采购，失败自动切换下一个。进价和库存每 30 秒自动同步一次。
         </AlertDescription>
       </Alert>
       <Card className="py-0">
