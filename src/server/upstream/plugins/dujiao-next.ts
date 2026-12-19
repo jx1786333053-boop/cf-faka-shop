@@ -1,5 +1,4 @@
 import { createHash, createHmac } from "node:crypto";
-import { marked } from "marked";
 import { pick, specLabel } from "../../../shared/dujiaonext";
 import { timingSafeEqual } from "../../services/auth";
 import { absUrl, HttpError, isTransient, yuanToCents, type PurchaseResult, type UpstreamAdapter, type UpstreamItem, type UpstreamPlugin } from "../types";
@@ -65,7 +64,7 @@ export function dujiaoNextAdapter(baseUrl: string, cred: Record<string, string>)
       return { name: String(d.site_name || ""), balance: `${d.balance ?? "?"} ${d.currency || ""}`.trim() };
     },
 
-    async catalog() {
+    async catalog() { const { marked } = await import("marked");
       const items: UpstreamItem[] = [];
       const catNames = new Map<number, string>();
       const cats = await req("GET", "/api/v1/upstream/categories").catch(() => ({ categories: [] }));
