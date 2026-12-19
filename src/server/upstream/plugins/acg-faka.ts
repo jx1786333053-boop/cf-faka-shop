@@ -55,9 +55,10 @@ export function acgFakaAdapter(baseUrl: string, cred: Record<string, string>): U
   }
 
   const fromTrade = (d: any, remote: string): PurchaseResult => {
-    const secret = d?.secret == null ? "" : String(d.secret);
-    if (Number(d?.delivery_status) === 1 && secret) return { state: "delivered", content: secret, remote, cost: d.amount != null ? yuanToCents(d.amount) : undefined };
-    return { state: "pending", remote, cost: d?.amount != null ? yuanToCents(d.amount) : undefined };
+    const raw = d?.secret ?? d?.result ?? d?.card ?? d?.cards ?? d?.content ?? "";
+    const secret = Array.isArray(raw) ? raw.join("\n") : String(raw || "");
+    if (secret && Number(d?.delivery_status ?? 1) === 1) return { state: "delivered", content: secret, remote: remote || String(d?.tradeNo || d?.trade_no || ""), cost: d.amount != null ? yuanToCents(d.amount) : undefined };
+    return { state: "pending", remote: remote || String(d?.tradeNo || d?.trade_no || ""), cost: d?.amount != null ? yuanToCents(d.amount) : undefined };
   };
 
   return {
@@ -137,7 +138,10 @@ export function acgFakaAdapter(baseUrl: string, cred: Record<string, string>): U
 
     async query({ remote, orderNo, ...rest }) {
       try {
-        if (remote) return fromTrade(await req("/shared/commodity/query", { tradeNo: remote }), remote);
+        if (remote) {
+          try { return fromTrade(await req("/shared/commodity/query", { tradeNo: remote }), remote); }
+          catch (e: any) { if (!/404|非 JSON/.test(e.message)) throw e; }
+        }
         const d = await req("/shared/commodity/queryByRequest", { request_no: md5(orderNo).slice(0, 19) });
         if (!d?.found) return this.purchase({ orderNo, ...rest });
         return fromTrade(d, String(d.trade_no || ""));
