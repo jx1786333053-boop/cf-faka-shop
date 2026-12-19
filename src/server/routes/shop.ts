@@ -161,20 +161,25 @@ shop.all("/pay/notify/:channelId", async (c) => {
   if (!channel) return c.text("channel not found", 404);
   const driver = DRIVERS[channel.driver];
   if (!driver) return c.text("driver not found", 404);
-  // 本地监听型通道没有平台回调：请求回调地址只会触发一次到账查询（结果以链上数据为准，可用外部定时器调用）
-  if (driver.watch) {
+  // 纯监听型通道（链上收款）没有平台回调：请求回调地址只会触发一次到账查询。
+  // 同时有 notify 和 watch 的通道（微信）走回调，watch 只作主动查单兜底。
+  if (driver.watch && !driver.notify) {
     const n = await watchPayments(platform, requestOrigin(c), { channelId: channel.id, interval: 5_000 });
     return c.json({ ok: true, confirmed: n });
   }
   if (!driver.notify) return c.text("notify not supported", 404);
   const result = await driver.notify(JSON.parse(channel.config || "{}"), c.req.raw);
-  if (!result.ok || !result.orderNo) return c.text(result.reply);
+  const reply = (body: string, status = result.replyStatus ?? 200) =>
+    c.body(body, status as any, { "content-type": result.replyContentType || "text/plain; charset=utf-8" });
+  const failReply = (msg: string, status: number) =>
+    reply(result.replyContentType?.includes("json") ? JSON.stringify({ code: "FAIL", message: msg }) : msg, status);
+  if (!result.ok || !result.orderNo) return reply(result.reply);
   const order = await db.first<any>(`SELECT * FROM orders WHERE order_no=?`, [result.orderNo]);
-  if (!order) return c.text("order not found", 404);
+  if (!order) return failReply("order not found", 404);
   if (result.amount !== undefined && result.amount + 1 < order.total) {
     console.error(`amount mismatch for ${order.order_no}: paid ${result.amount}, expect ${order.total}`);
-    return c.text("amount mismatch", 400);
+    return failReply("amount mismatch", 400);
   }
   await markPaid(platform, order.order_no, result.tradeNo || "", requestOrigin(c));
-  return c.text(result.reply);
+  return reply(result.reply);
 });
