@@ -43,6 +43,10 @@ export interface NotifyResult {
   amount?: number; // 分
   /** 返回给支付平台的响应体 */
   reply: string;
+  /** 响应 HTTP 状态码（默认 200；微信验签失败需返回 4xx 触发重试） */
+  replyStatus?: number;
+  /** 响应 Content-Type（默认 text/plain；微信要求 application/json） */
+  replyContentType?: string;
 }
 
 export interface ConfigField {
