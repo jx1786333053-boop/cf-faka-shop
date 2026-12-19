@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { Link, NavLink, Outlet } from "react-router";
-import { Search, ShoppingBag } from "lucide-react";
+import { BookOpen, Search, ShoppingBag } from "lucide-react";
 import { useSite } from "@/lib/site";
 import { applyTheme, parseTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -20,9 +20,13 @@ export function ShopLayout() {
             {site?.logo ? <img src={site.logo} className="size-7 rounded" /> : <ShoppingBag className="size-5" />}
             <span>{site?.site_name || "发卡商城"}</span>
           </Link>
-          <nav className="flex items-center gap-6">
+          <nav className="flex items-center gap-4 sm:gap-6">
             <NavLink to="/" end className={nav}>
               首页
+            </NavLink>
+            <NavLink to="/help" className={nav}>
+              <BookOpen className="size-4" />
+              教程中心
             </NavLink>
             <NavLink to="/query" className={nav}>
               <Search className="size-4" />
