@@ -121,7 +121,7 @@ export function acgFakaAdapter(baseUrl: string, cred: Record<string, string>): U
         num: quantity,
         card_id: 0,
         device: 0,
-        request_no: orderNo,
+        request_no: md5(orderNo).slice(0, 19),
       };
       if (item.meta.race) params.race = String(item.meta.race);
       if (item.meta.widget && buyerInput) params[String(item.meta.widget)] = buyerInput;
@@ -138,7 +138,7 @@ export function acgFakaAdapter(baseUrl: string, cred: Record<string, string>): U
     async query({ remote, orderNo, ...rest }) {
       try {
         if (remote) return fromTrade(await req("/shared/commodity/query", { tradeNo: remote }), remote);
-        const d = await req("/shared/commodity/queryByRequest", { request_no: orderNo });
+        const d = await req("/shared/commodity/queryByRequest", { request_no: md5(orderNo).slice(0, 19) });
         if (!d?.found) return this.purchase({ orderNo, ...rest });
         return fromTrade(d, String(d.trade_no || ""));
       } catch (e: any) {
