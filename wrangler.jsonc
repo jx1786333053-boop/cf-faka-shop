@@ -14,6 +14,6 @@
   // 一键部署时 Cloudflare 会自动创建 D1 / KV 并回填 ID；数据表在首次请求时自动初始化
   "d1_databases": [{ "binding": "DB", "database_name": "cf-faka-shop","database_id": "dff75fb7-6c03-4341-97bd-8b918b46b42e" }],
   "kv_namespaces": [{ "binding": "KV","id": "2716f70bb15a4d0fbdb2c24b1a37025d" }],
-  "triggers": { "crons": ["*/5 * * * *"] },
+  "triggers": { "crons": ["* * * * *"] },
   "observability": { "enabled": true }, "minify": true, "alias": { "mysql2/promise": "./src/server/migrate/mysql-stub.ts", "pg": "./src/server/migrate/pg-stub.ts" }
 }
