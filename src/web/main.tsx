@@ -10,6 +10,7 @@ import HomePage from "@/pages/shop/home";
 import ProductPage from "@/pages/shop/product";
 import OrderPage from "@/pages/shop/order";
 import QueryPage from "@/pages/shop/query";
+import { HelpDetailPage, HelpListPage } from "@/pages/shop/help";
 import "./index.css";
 
 const LoginPage = lazy(() => import("@/pages/admin/login"));
@@ -42,6 +43,8 @@ createRoot(document.getElementById("root")!).render(
               <Route path="product/:id" element={<ProductPage />} />
               <Route path="order/:no" element={<OrderPage />} />
               <Route path="query" element={<QueryPage />} />
+              <Route path="help" element={<HelpListPage />} />
+              <Route path="help/:slug" element={<HelpDetailPage />} />
               <Route path="*" element={<Empty>页面不存在</Empty>} />
             </Route>
             <Route path="admin/login" element={<LoginPage />} />
