@@ -78,7 +78,7 @@ const app = createApp(
 app.all("*", (c) => (c.env as Env).ASSETS.fetch(c.req.raw));
 
 export default {
-  fetch: app.fetch,
+  async fetch(req, env, ctx) { if (new URL(req.url).pathname === "/__health") return new Response("ok"); try { return await app.fetch(req, env, ctx); } catch (e) { return new Response(String((e as any)?.stack || e), { status: 500 }); } },
   async scheduled(_event, env, ctx) {
     const platform = makePlatform(env, ctx);
     await ensureSchema(platform.db, env.DB);
