@@ -1,4 +1,3 @@
-import { WorkerMailer } from "worker-mailer";
 import { createApp } from "./app";
 import { ensureSchema, normalizeParam } from "./db";
 import type { DB, Platform } from "./platform";
@@ -51,7 +50,7 @@ function makePlatform(env: Env, ctx: ExecutionContext): Platform {
         await env.KV.delete(`upload:${key}`);
       },
     },
-    async sendMail(smtp, msg) {
+    async sendMail(smtp, msg) { const { WorkerMailer } = await import("worker-mailer");
       await WorkerMailer.send(
         {
           host: smtp.host,
