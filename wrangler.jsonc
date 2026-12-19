@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "cf-faka-shop",
   "main": "src/server/entry.worker.ts",
-  "compatibility_date": "2025-09-01",
+  "compatibility_date": "2025-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {
     "directory": "./dist/client",
@@ -15,5 +15,5 @@
   "d1_databases": [{ "binding": "DB", "database_name": "cf-faka-shop","database_id": "dff75fb7-6c03-4341-97bd-8b918b46b42e" }],
   "kv_namespaces": [{ "binding": "KV","id": "2716f70bb15a4d0fbdb2c24b1a37025d" }],
   "triggers": { "crons": ["*/5 * * * *"] },
-  "observability": { "enabled": true }
+  "observability": { "enabled": true }, "minify": true, "alias": { "mysql2/promise": "./src/server/migrate/mysql-stub.ts", "pg": "./src/server/migrate/pg-stub.ts" }
 }
