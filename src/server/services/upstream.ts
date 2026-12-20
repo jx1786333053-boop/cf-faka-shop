@@ -77,10 +77,10 @@ export async function syncSource(platform: Platform, src: SourceRow) {
   for (let i = 0; i < stmts.length; i += 50) await db.batch(stmts.slice(i, i + 50));
   // 上游新品 -> 自动导入上架（按上游分类名归类，没有的分类自动创建；每轮最多20个，余下下轮）
   const boundRefs = new Set(binds.filter((b) => !b.option_id).map((b) => b.ref));
-  const fresh = items.filter((i) => !boundRefs.has(i.ref)).slice(0, 20);
+  const fresh = items.filter((i) => !boundRefs.has(i.ref) && i.available && (i as any).delivery !== "manual").slice(0, 20);
   let imported = 0;
   for (const it of fresh) {
-    let cat = (await db.all<any>(`SELECT id FROM categories WHERE name=?`, [it.category || "其他"]))[0];
+    let cat = (await db.all<any>(`SELECT id, icon FROM categories WHERE name=?`, [it.category || "其他"]))[0];
     if (!cat) {
       const r = await db.run(`INSERT INTO categories (name, icon, sort, enabled, created_at) VALUES (?, '', 0, 1, ?)`, [it.category || "其他", now()]);
       cat = { id: r.lastId };
@@ -90,7 +90,7 @@ export async function syncSource(platform: Platform, src: SourceRow) {
     const r = await db.run(
       `INSERT INTO products (category_id, name, summary, description, cover, price, original_price, delivery_type, min_qty, max_qty, input_label, sort, enabled, created_at, updated_at)
        VALUES (?,?,?,?,?,?,0,'upstream',?,?,?,0,1,?,?)`,
-      [cat.id, it.name, it.summary, it.description, it.cover, markupPrice(src, it.cost), minQty, it.max_qty, it.input_label, ts, ts],
+      [cat.id, it.name, it.summary, it.description, cat.icon || "", markupPrice(src, it.cost), minQty, it.max_qty, it.input_label, ts, ts],
     );
     await db.run(
       `INSERT INTO upstream_bindings (product_id, option_id, source_id, ref, name, meta, cost, stock, priority, auto_price, enabled, available, updated_at)
