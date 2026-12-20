@@ -32,45 +32,101 @@ export async function syncSource(platform: Platform, src: SourceRow) {
     throw e;
   }
   const byRef = new Map(items.map((i) => [i.ref, i]));
-  const binds = await db.all<any>(`SELECT b.*, COALESCE(o.price,p.price) AS cur_price FROM upstream_bindings b LEFT JOIN products p ON p.id=b.product_id LEFT JOIN product_options o ON o.id=b.option_id WHERE b.source_id=?`, [src.id]);
+  // 带上当前售价：只写有变化的行。30 秒同步一次时全量更新会超 D1 免费写额度（10 万行/天），
+  // 差异更新后无变化时整次同步只写货源行本身。
+  const binds = await db.all<any>(
+    `SELECT b.*, COALESCE(o.price, p.price) AS cur_price, p.enabled AS product_enabled FROM upstream_bindings b
+     LEFT JOIN products p ON p.id=b.product_id LEFT JOIN product_options o ON o.id=b.option_id
+     WHERE b.source_id=?`,
+    [src.id],
+  );
   const stmts: { sql: string; params: any[] }[] = [];
   let missing = 0;
   for (const b of binds) {
     const it = byRef.get(b.ref);
     if (!it) {
-      missing++; if (b.available !== 0 || b.stock !== 0)
-      stmts.push({ sql: `UPDATE upstream_bindings SET available=0, stock=0, updated_at=? WHERE id=?`, params: [now(), b.id] });
+      missing++;
+      if (b.available !== 0 || b.stock !== 0)
+        stmts.push({ sql: `UPDATE upstream_bindings SET available=0, stock=0, updated_at=? WHERE id=?`, params: [now(), b.id] });
+      // 上游下架 -> 本站自动下架（仅整品绑定；规格绑定不整品下架）
+      if (!b.option_id && b.product_enabled)
+        stmts.push({ sql: `UPDATE products SET enabled=0, updated_at=? WHERE id=?`, params: [now(), b.product_id] });
       continue;
     }
-    const meta = JSON.stringify(it.meta); const available = it.available ? 1 : 0; if (b.name !== it.name || b.cost !== it.cost || b.stock !== it.stock || b.available !== available || b.meta !== meta) stmts.push({
-      sql: `UPDATE upstream_bindings SET name=?, cost=?, stock=?, available=?, meta=?, updated_at=? WHERE id=?`,
-      params: [it.name, it.cost, it.stock, available, meta, now(), b.id],
-    });
+    // 上游重新上架 -> 本站自动恢复上架（只恢复因上游消失被下架的，手动下架的不动）
+    if (!b.option_id && !b.product_enabled && b.available === 0)
+      stmts.push({ sql: `UPDATE products SET enabled=1, updated_at=? WHERE id=?`, params: [now(), b.product_id] });
+    const meta = JSON.stringify(it.meta);
+    const available = it.available ? 1 : 0;
+    if (b.name !== it.name || b.cost !== it.cost || b.stock !== it.stock || b.available !== available || b.meta !== meta)
+      stmts.push({
+        sql: `UPDATE upstream_bindings SET name=?, cost=?, stock=?, available=?, meta=?, updated_at=? WHERE id=?`,
+        params: [it.name, it.cost, it.stock, available, meta, now(), b.id],
+      });
     if (b.auto_price && it.cost > 0) {
-      const price = markupPrice(src, it.cost); if (b.cur_price !== price)
-      stmts.push(
-        b.option_id
-          ? { sql: `UPDATE product_options SET price=? WHERE id=?`, params: [price, b.option_id] }
-          : { sql: `UPDATE products SET price=?, updated_at=? WHERE id=?`, params: [price, now(), b.product_id] },
-      );
+      const price = markupPrice(src, it.cost);
+      // 与当前售价比对：进价没变但加价规则改过时也能靠手动同步重算
+      if (b.cur_price !== price)
+        stmts.push(
+          b.option_id
+            ? { sql: `UPDATE product_options SET price=? WHERE id=?`, params: [price, b.option_id] }
+            : { sql: `UPDATE products SET price=?, updated_at=? WHERE id=?`, params: [price, now(), b.product_id] },
+        );
     }
   }
   for (let i = 0; i < stmts.length; i += 50) await db.batch(stmts.slice(i, i + 50));
+  // 上游新品 -> 自动导入上架（按上游分类名归类，没有的分类自动创建；每轮最多20个，余下下轮）
+  const boundRefs = new Set(binds.filter((b) => !b.option_id).map((b) => b.ref));
+  const fresh = items.filter((i) => !boundRefs.has(i.ref)).slice(0, 20);
+  let imported = 0;
+  for (const it of fresh) {
+    let cat = await db.get<any>(`SELECT id FROM categories WHERE name=?`, [it.category || "其他"]);
+    if (!cat) {
+      const r = await db.run(`INSERT INTO categories (name, icon, sort, enabled, created_at) VALUES (?, '', 0, 1, ?)`, [it.category || "其他", now()]);
+      cat = { id: r.lastId };
+    }
+    const minQty = Math.max(it.min_qty || 1, it.cost > 0 && it.cost < 100 ? Math.ceil(100 / it.cost) : 1);
+    const ts = now();
+    const r = await db.run(
+      `INSERT INTO products (category_id, name, summary, description, cover, price, original_price, delivery_type, min_qty, max_qty, input_label, sort, enabled, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,0,'upstream',?,?,?,0,1,?,?)`,
+      [cat.id, it.name, it.summary, it.description, it.cover, markupPrice(src, it.cost), minQty, it.max_qty, it.input_label, ts, ts],
+    );
+    await db.run(
+      `INSERT INTO upstream_bindings (product_id, option_id, source_id, ref, name, meta, cost, stock, priority, auto_price, enabled, available, updated_at)
+       VALUES (?,0,?,?,?,?,?,?,0,1,1,?,?)`,
+      [r.lastId, src.id, it.ref, it.name, JSON.stringify(it.meta), it.cost, it.stock, it.available ? 1 : 0, ts],
+    );
+    imported++;
+  }
   let balance = src.balance;
   try {
     balance = (await adapterFor(src).test()).balance;
   } catch {}
   await db.run(`UPDATE upstream_sources SET last_sync_at=?, last_error='', balance=? WHERE id=?`, [now(), balance, src.id]);
-  return { items: items.length, bindings: binds.length, missing, changed: stmts.length };
+  return { items: items.length, bindings: binds.length, missing, imported, changed: stmts.length };
 }
 
-/** 定时任务：同步所有到期货源（默认 25 秒阈值，配合每分钟 cron 内两次调用实现约 30 秒同步） */
+/**
+ * 定时任务：同步所有到期的货源（每 30 秒一轮；到期阈值取 25 秒留执行耗时余量，
+ * 否则第二轮会因 last_sync_at 差几百毫秒未到期被跳过。一次同步每货源只有 2 个上游请求）。
+ * 先原子认领（条件更新 last_sync_at）再同步，避免 cron 重叠时同一货源并发同步；
+ * 失败时 syncSource 也会写 last_sync_at，下次到期才重试，不会重试风暴。
+ */
 export async function syncDueSources(platform: Platform, intervalMs = 25_000) {
-  const cutoff = now() - intervalMs; const due = await platform.db.all<SourceRow>(
-    `SELECT * FROM upstream_sources WHERE enabled=1 AND (last_sync_at IS NULL OR last_sync_at<?) ORDER BY COALESCE(last_sync_at,0)`,
+  const cutoff = now() - intervalMs;
+  const due = await platform.db.all<SourceRow>(
+    `SELECT * FROM upstream_sources WHERE enabled=1 AND (last_sync_at IS NULL OR last_sync_at < ?) ORDER BY COALESCE(last_sync_at, 0)`,
     [cutoff],
   );
-  for (const src of due) { const claim = await platform.db.run(`UPDATE upstream_sources SET last_sync_at=? WHERE id=? AND enabled=1 AND (last_sync_at IS NULL OR last_sync_at<?)`, [now(), src.id, cutoff]); if (!claim.changes) continue; await syncSource(platform, src).catch((e) => console.error("sync source failed", src.name, e?.message)); }
+  for (const src of due) {
+    const claim = await platform.db.run(
+      `UPDATE upstream_sources SET last_sync_at=? WHERE id=? AND enabled=1 AND (last_sync_at IS NULL OR last_sync_at < ?)`,
+      [now(), src.id, cutoff],
+    );
+    if (!claim.changes) continue; // 已被另一轮同步认领
+    await syncSource(platform, src).catch((e) => console.error("sync source failed", src.name, e?.message));
+  }
 }
 
 /**
