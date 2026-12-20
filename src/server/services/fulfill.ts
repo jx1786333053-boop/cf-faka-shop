@@ -6,6 +6,7 @@ import { notify, orderLines } from "./notify";
 import { orderLink } from "./order";
 import { getSettings } from "./settings";
 import { now } from "./util";
+import { manualPriceFor } from "./upstream";
 
 /**
  * 复杂订单的履约：带规格/附加项，或使用上游货源的商品。
@@ -80,6 +81,50 @@ async function fulfillManual(platform: Platform, order: any, part: Part) {
   await savePart(platform, part.id, { attempts: 1, error: "等待人工发货" });
 }
 
+
+/* ------------------------------ 本地卡密池 ------------------------------ */
+// 手动定价的低价商品（Muse 10亿/20亿）：顾客可买 1 个，但上游单价<¥1 采购会被拒，
+// 须一次拿够最低量（ceil(100/进价分)）。余量卡密存入 cards 表作池（status=0），
+// 下次先从池里发（先入先出、原子扣减防重复），不够再采购补池。
+
+const isPoolProduct = (order: any) => manualPriceFor(String(order.product_name || "")) != null;
+
+/** 原子扣池：把最多 quantity 张池卡标记为本订单所有，返回扣到的卡 */
+async function claimPool(platform: Platform, order: any, part: Part) {
+  const db = platform.db;
+  await db.run(
+    `UPDATE cards SET status=1, order_id=?, sold_at=? WHERE id IN (
+       SELECT id FROM cards WHERE product_id=? AND option_id=? AND status=0 AND is_loop=0 ORDER BY id LIMIT ?
+     ) AND status=0`,
+    [order.id, now(), order.product_id, part.option_id, part.quantity],
+  );
+  return db.all<{ id: number; content: string }>(
+    `SELECT id, content FROM cards WHERE order_id=? AND product_id=? AND option_id=? ORDER BY id`,
+    [order.id, order.product_id, part.option_id],
+  );
+}
+
+async function releasePool(platform: Platform, ids: number[]) {
+  if (!ids.length) return;
+  await platform.db.run(
+    `UPDATE cards SET status=0, order_id=NULL, sold_at=NULL WHERE id IN (${ids.map(() => "?").join(",")})`,
+    ids,
+  );
+}
+
+/** 采购余量入池（去重：已在池中或已售出的同内容不重复入） */
+async function stockPool(platform: Platform, order: any, part: Part, contents: string[]) {
+  const db = platform.db;
+  for (const content of contents) {
+    if (!content.trim()) continue;
+    const exist = await db.first(`SELECT id FROM cards WHERE product_id=? AND option_id=? AND content=?`, [order.product_id, part.option_id, content]);
+    if (!exist)
+      await db.run(`INSERT INTO cards (product_id, option_id, content, status, is_loop, created_at) VALUES (?,?,?,0,0,?)`, [
+        order.product_id, part.option_id, content, now(),
+      ]);
+  }
+}
+
 /* ------------------------------ 上游货源 ------------------------------ */
 
 async function fulfillUpstream(platform: Platform, order: any, part: Part) {
@@ -87,6 +132,17 @@ async function fulfillUpstream(platform: Platform, order: any, part: Part) {
   const s = await getSettings(db);
   const tried = new Set(part.tried.split(",").filter(Boolean).map(Number));
   let p = { ...part };
+  const pool = isPoolProduct(order);
+  // 先扣池：池里够就直接发，不产生采购
+  let claimed: { id: number; content: string }[] = [];
+  if (pool) {
+    claimed = await claimPool(platform, order, p);
+    if (claimed.length >= p.quantity) {
+      await savePart(platform, p.id, { status: "delivered", content: claimed.slice(0, p.quantity).map((c) => c.content).join("\n"), error: "", cost: 0 });
+      return;
+    }
+  }
+  const need = p.quantity - claimed.length;
 
   for (let guard = 0; guard < 6; guard++) {
     const bindings = await db.all<any>(
@@ -98,6 +154,7 @@ async function fulfillUpstream(platform: Platform, order: any, part: Part) {
     const current = (p.binding_id && !tried.has(p.binding_id) && bindings.find((b) => b.id === p.binding_id)) ||
       bindings.find((b) => !tried.has(b.id) && b.source_enabled && b.available && b.stock !== 0);
     if (!current) {
+      await releasePool(platform, claimed.map((c) => c.id));
       const reason = bindings.length ? p.error || "所有货源都无法完成采购" : "没有绑定可用的货源";
       await savePart(platform, p.id, { status: "failed", error: reason, binding_id: null, remote: "", tried: [...tried].join(",") });
       return;
@@ -105,10 +162,12 @@ async function fulfillUpstream(platform: Platform, order: any, part: Part) {
 
     // 每个(部分, 货源)使用独立的幂等号，异次元要求 ≤32 位字母数字
     const key = `${order.order_no}${p.id.toString(36)}${current.id.toString(36)}`.slice(0, 32);
+    // 卡密池商品：采购量 = max(还差的数量, 上游最低采购量)，余量入池
+    const buyQty = pool && current.cost > 0 ? Math.max(need, Math.ceil(100 / current.cost)) : p.quantity;
     const input = {
       orderNo: key,
       item: { ref: current.ref, meta: JSON.parse(current.meta || "{}") },
-      quantity: p.quantity,
+      quantity: buyQty,
       buyerInput: order.buyer_input || "",
       callbackUrl: /^https:\/\//.test(s.site_url) ? `${s.site_url.replace(/\/+$/, "")}/api/upstream/callback/${current.source_id}` : undefined,
     };
@@ -122,17 +181,30 @@ async function fulfillUpstream(platform: Platform, order: any, part: Part) {
     const tag = `[${current.source_name}] `;
 
     if (r.state === "delivered") {
-      await savePart(platform, p.id, { status: "delivered", content: r.content, binding_id: current.id, remote: r.remote, error: "", cost: r.cost ?? current.cost * p.quantity });
+      if (pool) {
+        const lines = r.content.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+        if (lines.length >= need) {
+          await stockPool(platform, order, p, lines.slice(need));
+          const content = [...claimed.map((c) => c.content), ...lines.slice(0, need)].join("\n");
+          await savePart(platform, p.id, { status: "delivered", content, binding_id: current.id, remote: r.remote, error: "", cost: r.cost ?? current.cost * buyQty });
+          return;
+        }
+        // 卡密行数对不上采购量：不拆分、整单交付并释放池卡，避免丢卡
+        await releasePool(platform, claimed.map((c) => c.id));
+      }
+      await savePart(platform, p.id, { status: "delivered", content: r.content, binding_id: current.id, remote: r.remote, error: "", cost: r.cost ?? current.cost * buyQty });
       return;
     }
     if (r.state === "pending") {
+      await releasePool(platform, claimed.map((c) => c.id));
       await savePart(platform, p.id, {
         binding_id: current.id, remote: r.remote, error: `${tag}上游已接单，等待发货`, attempts: p.attempts + 1,
-        next_at: now() + BACKOFF[Math.min(p.attempts, BACKOFF.length - 1)], cost: r.cost ?? current.cost * p.quantity,
+        next_at: now() + BACKOFF[Math.min(p.attempts, BACKOFF.length - 1)], cost: r.cost ?? current.cost * buyQty,
       });
       return;
     }
     if (r.state === "retry" && p.attempts < MAX_RETRY) {
+      await releasePool(platform, claimed.map((c) => c.id));
       await savePart(platform, p.id, {
         binding_id: current.id, remote: r.remote ?? p.remote, error: tag + r.error, attempts: p.attempts + 1,
         next_at: now() + BACKOFF[Math.min(p.attempts, BACKOFF.length - 1)],
@@ -141,6 +213,8 @@ async function fulfillUpstream(platform: Platform, order: any, part: Part) {
     }
     // 明确失败（或多次重试仍失败）：换下一个货源
     if (/stock|库存/i.test(r.error)) await db.run(`UPDATE upstream_bindings SET stock=0 WHERE id=?`, [current.id]);
+    await releasePool(platform, claimed.map((c) => c.id));
+    claimed = [];
     tried.add(current.id);
     p = { ...p, binding_id: null, remote: "", attempts: 0, error: tag + r.error };
     await savePart(platform, p.id, { binding_id: null, remote: "", attempts: 0, error: p.error, tried: [...tried].join(",") });
