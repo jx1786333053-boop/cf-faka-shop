@@ -80,7 +80,7 @@ export async function syncSource(platform: Platform, src: SourceRow) {
   const fresh = items.filter((i) => !boundRefs.has(i.ref)).slice(0, 20);
   let imported = 0;
   for (const it of fresh) {
-    let cat = await db.get<any>(`SELECT id FROM categories WHERE name=?`, [it.category || "其他"]);
+    let cat = (await db.all<any>(`SELECT id FROM categories WHERE name=?`, [it.category || "其他"]))[0];
     if (!cat) {
       const r = await db.run(`INSERT INTO categories (name, icon, sort, enabled, created_at) VALUES (?, '', 0, 1, ?)`, [it.category || "其他", now()]);
       cat = { id: r.lastId };
