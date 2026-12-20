@@ -9,6 +9,17 @@ export interface SourceRow {
 }
 
 /** 按货源的加价规则计算售价：percent = 进价 ×(1+x%)，fixed = 进价 + x 分 */
+/**
+ * 手动定价商品（爸爸定价，同步不得覆盖）：Muse 10亿 ¥5/个、20亿 ¥7/个，可买 1 个，
+ * 发货走本地卡密池（采购按上游最低量拿够、余量入池，见 fulfill.ts）。
+ * 改价改这里并重新部署；同步每轮会把价格/最低量/关自动跟价校正回来。
+ */
+export const MANUAL_PRICE: { match: RegExp; price: number }[] = [
+  { match: /MUSE AI 10亿/i, price: 500 },
+  { match: /MUSE AI 20亿/i, price: 700 },
+];
+export const manualPriceFor = (name: string) => MANUAL_PRICE.find((m) => m.match.test(name))?.price;
+
 export function markupPrice(src: Pick<SourceRow, "markup_type" | "markup_value">, cost: number) {
   return src.markup_type === "fixed" ? cost + src.markup_value : Math.round((cost * (100 + src.markup_value)) / 100);
 }
@@ -35,7 +46,7 @@ export async function syncSource(platform: Platform, src: SourceRow) {
   // 带上当前售价：只写有变化的行。30 秒同步一次时全量更新会超 D1 免费写额度（10 万行/天），
   // 差异更新后无变化时整次同步只写货源行本身。
   const binds = await db.all<any>(
-    `SELECT b.*, COALESCE(o.price, p.price) AS cur_price, p.enabled AS product_enabled FROM upstream_bindings b
+    `SELECT b.*, COALESCE(o.price, p.price) AS cur_price, p.enabled AS product_enabled, p.name AS product_name, p.price AS product_price, p.min_qty AS product_min_qty FROM upstream_bindings b
      LEFT JOIN products p ON p.id=b.product_id LEFT JOIN product_options o ON o.id=b.option_id
      WHERE b.source_id=?`,
     [src.id],
@@ -63,7 +74,13 @@ export async function syncSource(platform: Platform, src: SourceRow) {
         sql: `UPDATE upstream_bindings SET name=?, cost=?, stock=?, available=?, meta=?, updated_at=? WHERE id=?`,
         params: [it.name, it.cost, it.stock, available, meta, now(), b.id],
       });
-    if (b.auto_price && it.cost > 0) {
+    const manual = manualPriceFor(b.product_name || it.name);
+    if (manual != null && !b.option_id) {
+      // 手动定价：关自动跟价、固定售价、允许买 1 个（卡密池兜底采购最低量）
+      if (b.auto_price) stmts.push({ sql: `UPDATE upstream_bindings SET auto_price=0, updated_at=? WHERE id=?`, params: [now(), b.id] });
+      if (b.product_price !== manual || b.product_min_qty !== 1)
+        stmts.push({ sql: `UPDATE products SET price=?, min_qty=1, updated_at=? WHERE id=?`, params: [manual, now(), b.product_id] });
+    } else if (b.auto_price && it.cost > 0) {
       const price = markupPrice(src, it.cost);
       // 与当前售价比对：进价没变但加价规则改过时也能靠手动同步重算
       if (b.cur_price !== price)
@@ -85,17 +102,18 @@ export async function syncSource(platform: Platform, src: SourceRow) {
       const r = await db.run(`INSERT INTO categories (name, icon, sort, enabled, created_at) VALUES (?, '', 0, 1, ?)`, [it.category || "其他", now()]);
       cat = { id: r.lastId };
     }
-    const minQty = Math.max(it.min_qty || 1, it.cost > 0 && it.cost < 100 ? Math.ceil(100 / it.cost) : 1);
+    const manual = manualPriceFor(it.name);
+    const minQty = manual != null ? 1 : Math.max(it.min_qty || 1, it.cost > 0 && it.cost < 100 ? Math.ceil(100 / it.cost) : 1);
     const ts = now();
     const r = await db.run(
       `INSERT INTO products (category_id, name, summary, description, cover, price, original_price, delivery_type, min_qty, max_qty, input_label, sort, enabled, created_at, updated_at)
        VALUES (?,?,?,?,?,?,0,'upstream',?,?,?,0,1,?,?)`,
-      [cat.id, it.name, it.summary, it.description, cat.icon || "", markupPrice(src, it.cost), minQty, it.max_qty, it.input_label, ts, ts],
+      [cat.id, it.name, it.summary, it.description, cat.icon || "", manual ?? markupPrice(src, it.cost), minQty, it.max_qty, it.input_label, ts, ts],
     );
     await db.run(
       `INSERT INTO upstream_bindings (product_id, option_id, source_id, ref, name, meta, cost, stock, priority, auto_price, enabled, available, updated_at)
        VALUES (?,0,?,?,?,?,?,?,0,1,1,?,?)`,
-      [r.lastId, src.id, it.ref, it.name, JSON.stringify(it.meta), it.cost, it.stock, it.available ? 1 : 0, ts],
+      [r.lastId, src.id, it.ref, it.name, JSON.stringify(it.meta), it.cost, it.stock, manual != null ? 0 : 1, it.available ? 1 : 0, ts],
     );
     imported++;
   }
@@ -152,15 +170,16 @@ export async function importItems(platform: Platform, src: SourceRow, refs: stri
       continue;
     }
     const ts = now();
+    const manual = manualPriceFor(it.name);
     const r = await db.run(
       `INSERT INTO products (category_id, name, summary, description, cover, price, original_price, delivery_type, min_qty, max_qty, input_label, sort, enabled, created_at, updated_at)
        VALUES (?,?,?,?,?,?,0,'upstream',?,?,?,0,1,?,?)`,
-      [categoryId, it.name, it.summary, it.description, it.cover, markupPrice(src, it.cost), it.min_qty, it.max_qty, it.input_label, ts, ts],
+      [categoryId, it.name, it.summary, it.description, it.cover, manual ?? markupPrice(src, it.cost), manual != null ? 1 : it.min_qty, it.max_qty, it.input_label, ts, ts],
     );
     await db.run(
       `INSERT INTO upstream_bindings (product_id, option_id, source_id, ref, name, meta, cost, stock, priority, auto_price, enabled, available, updated_at)
-       VALUES (?,0,?,?,?,?,?,?,0,1,1,?,?)`,
-      [r.lastId, src.id, it.ref, it.name, JSON.stringify(it.meta), it.cost, it.stock, it.available ? 1 : 0, ts],
+       VALUES (?,0,?,?,?,?,?,?,0,?,1,?,?)`,
+      [r.lastId, src.id, it.ref, it.name, JSON.stringify(it.meta), it.cost, it.stock, manual != null ? 0 : 1, it.available ? 1 : 0, ts],
     );
     created++;
   }
