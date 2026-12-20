@@ -272,6 +272,19 @@ admin.get("/cards", async (c) => {
   return c.json({ rows, total: total?.n ?? 0 });
 });
 
+/* 本地卡密池汇总：按商品看池内剩余（status=0）与最老入池时间，防过期积压 */
+admin.get("/pool", async (c) => {
+  const db = c.get("platform").db;
+  const rows = await db.all(
+    `SELECT c.product_id, p.name AS product_name, COUNT(*) AS pool_count,
+            MIN(c.created_at) AS oldest_at, MAX(c.created_at) AS newest_at
+     FROM cards c LEFT JOIN products p ON p.id = c.product_id
+     WHERE c.status = 0 AND c.is_loop = 0
+     GROUP BY c.product_id ORDER BY pool_count DESC`,
+  );
+  return c.json({ rows });
+});
+
 admin.post("/cards/import", async (c) => {
   const db = c.get("platform").db;
   const b = await c.req.json<{ product_id: number; option_id?: number; content: string; is_loop?: boolean; dedupe?: boolean; separator?: string }>();
