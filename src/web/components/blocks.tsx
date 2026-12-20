@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import {
-  Clock, CreditCard, Gift, Headphones, Heart, ImageIcon, Megaphone, Package, Search, ShieldCheck, Star, ThumbsUp, Truck, Zap,
+  ChevronDown, ChevronUp, Clock, CreditCard, Gift, Headphones, Heart, ImageIcon, Megaphone, Package, Search, ShieldCheck, Star, ThumbsUp, Truck, X, Zap,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -34,7 +34,7 @@ export const FEATURE_ICONS: Record<string, typeof Zap> = {
 // Tailwind 需要完整类名，不能动态拼接
 const COLS: Record<number, string> = { 1: "", 2: "md:grid-cols-2", 3: "md:grid-cols-3", 4: "md:grid-cols-3 lg:grid-cols-4", 5: "md:grid-cols-4 lg:grid-cols-5" };
 const MOBILE_COLS: Record<number, string> = { 1: "grid-cols-1", 2: "grid-cols-2" };
-const HERO_SIZE = { sm: "py-6", md: "py-10", lg: "py-20" };
+const HERO_SIZE = { sm: "py-5", md: "py-8", lg: "py-10 md:py-14" };
 
 const withDefaults = <P,>(b: Block): P => ({ ...blockMeta(b.type)!.defaults(), ...b.props }) as P;
 
@@ -191,41 +191,228 @@ function NoticeBlock({ p }: { p: NoticeProps }) {
 
 /* ----------------------------- 商品列表 ----------------------------- */
 
+const HOT_KEYWORDS = ["ChatGPT", "Gemini", "Muse", "Grok", "Netflix", "苹果ID", "Telegram", "Gmail"];
+// 分类展示顺序（爸爸定）：ChatGPT、谷歌、Muse 前三；飞机号（精品/靓号类）、邮箱类（Gmail/微软）往后排
+const HOT_CATEGORIES = ["gpt成品", "gpt账号", "gemini", "muse", "grok", "netflix", "capcut", "codex", "苹果", "gmail", "微软", "精品", "靓号"];
+const categoryRank = (name: string) => {
+  const i = HOT_CATEGORIES.findIndex((h) => name.toLowerCase().includes(h));
+  return i === -1 ? HOT_CATEGORIES.length : i;
+};
+const SEARCH_ALIASES: Record<string, string[]> = {
+  chatgpt: ["gpt", "chatgpt"],
+  gpt: ["gpt"],
+  飞机: ["telegram"],
+  电报: ["telegram"],
+  tg: ["telegram"],
+  苹果: ["苹果", "apple", "icloud"],
+  谷歌: ["gmail", "gemini", "google"],
+  邮箱: ["gmail", "微软", "邮箱"],
+  会员: ["会员", "plus", "premium"],
+};
+
+const norm = (t: string) => t.toLowerCase().replace(/[\s\-_/|.·]+/g, "");
+
+function matchProduct(x: CatalogProduct, catName: string, kw: string) {
+  const hay = norm(`${x.name} ${x.summary || ""} ${catName}`);
+  return kw
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((token) => {
+      const variants = SEARCH_ALIASES[token] || [token];
+      return variants.some((v) => hay.includes(norm(v)));
+    });
+}
+
 function ProductsBlock({ p, theme, catalog, loading }: { p: ProductsProps; theme: Theme; catalog: Catalog | null; loading: boolean }) {
+  const [params, setParams] = useSearchParams();
   const [cat, setCat] = useState(0);
-  const [kw, setKw] = useState("");
+  const [kw, setKw] = useState(params.get("q") || "");
+  const [expanded, setExpanded] = useState(false);
   const fixed = p.category > 0;
+
+  // 顶部搜索框跳回首页时，把 ?q= 同步进商品区搜索
+  useEffect(() => {
+    const q = params.get("q") || "";
+    setKw((prev) => (prev === q ? prev : q));
+    if (q) document.getElementById("products")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params]);
+
+  const catName = useMemo(() => new Map((catalog?.categories || []).map((c) => [c.id, c.name])), [catalog]);
+  const counts = useMemo(() => {
+    const m = new Map<number, number>();
+    for (const x of catalog?.products || []) m.set(x.category_id, (m.get(x.category_id) || 0) + 1);
+    return m;
+  }, [catalog]);
+
+  const orderedCats = useMemo(() => {
+    const cats = [...(catalog?.categories || [])];
+    return cats
+      .map((c, i) => ({ c, i }))
+      .sort((a, b) => categoryRank(a.c.name) - categoryRank(b.c.name) || a.i - b.i)
+      .map(({ c }) => ({ id: c.id, name: c.name, count: counts.get(c.id) || 0 }));
+  }, [catalog, counts]);
 
   const products = useMemo(() => {
     let list = catalog?.products || [];
     const c = fixed ? p.category : cat;
     if (c) list = list.filter((x) => x.category_id === c);
-    if (kw.trim()) list = list.filter((x) => x.name.toLowerCase().includes(kw.trim().toLowerCase()));
+    if (kw.trim()) {
+      list = list.filter((x) => matchProduct(x, catName.get(x.category_id) || "", kw));
+      // 搜索时：名称直接命中靠前，其次按分类优先级（ChatGPT/谷歌/Muse 优先），有库存靠前
+      const k = norm(kw);
+      list = [...list].sort((a, b) => {
+        const score = (x: CatalogProduct) =>
+          (norm(x.name).includes(k) ? 100 : 0) +
+          (HOT_CATEGORIES.length - categoryRank(catName.get(x.category_id) || "")) * 2 +
+          (x.stock > 0 ? 1 : 0);
+        return score(b) - score(a);
+      });
+    } else if (!c) {
+      // 全部商品默认按分类优先级排：ChatGPT、谷歌、Muse 在最前，飞机号/邮箱类在后
+      list = [...list]
+        .map((x, i) => ({ x, i }))
+        .sort(
+          (a, b) =>
+            categoryRank(catName.get(a.x.category_id) || "") - categoryRank(catName.get(b.x.category_id) || "") || a.i - b.i,
+        )
+        .map(({ x }) => x);
+    }
     if (p.limit > 0) list = list.slice(0, p.limit);
     return list;
-  }, [catalog, cat, kw, fixed, p.category, p.limit]);
+  }, [catalog, cat, kw, fixed, p.category, p.limit, catName]);
+
+  const hotProducts = useMemo(
+    () =>
+      [...(catalog?.products || [])]
+        .filter((x) => x.stock > 0)
+        .sort((a, b) => b.sales - a.sales || a.price - b.price)
+        .slice(0, 4),
+    [catalog],
+  );
+
+  const setKeyword = (v: string) => {
+    setKw(v);
+    if (params.get("q")) setParams(v.trim() ? { q: v.trim() } : {}, { replace: true });
+  };
 
   const gridCls = p.cardStyle === "list" ? "grid grid-cols-1 gap-3 md:grid-cols-2" : cn("grid gap-4", MOBILE_COLS[p.mobileColumns], COLS[p.columns]);
   const showTabs = !fixed && p.showCategories;
+  const total = catalog?.products.length || 0;
 
   return (
-    <section className="space-y-4">
+    <section id="products" className="scroll-mt-32 space-y-4 md:scroll-mt-20">
       {p.title && <h2 className="text-xl font-semibold tracking-tight">{p.title}</h2>}
+
       {(showTabs || p.showSearch) && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          {showTabs ? <Categories style={p.categoryStyle} items={[{ id: 0, name: "全部" }, ...(catalog?.categories || [])]} value={cat} onChange={setCat} /> : <span />}
+        <div className="bg-card space-y-3 rounded-xl border p-3 sm:p-4">
           {p.showSearch && (
-            <div className="relative w-full sm:w-64">
-              <Search className="text-muted-foreground absolute top-1/2 left-3 size-4 -translate-y-1/2" />
-              <Input className="pl-9" placeholder="搜索商品" value={kw} onChange={(e) => setKw(e.target.value)} />
+            <>
+              <div className="relative">
+                <Search className="text-muted-foreground absolute top-1/2 left-3.5 size-5 -translate-y-1/2" />
+                <Input
+                  className="h-11 rounded-full pr-10 pl-11 text-base md:text-base"
+                  placeholder="搜商品名，如 Muse、ChatGPT、飞机号、苹果ID"
+                  value={kw}
+                  onChange={(e) => setKeyword(e.target.value)}
+                  enterKeyHint="search"
+                />
+                {kw && (
+                  <button
+                    type="button"
+                    aria-label="清空搜索"
+                    onClick={() => setKeyword("")}
+                    className="text-muted-foreground hover:text-foreground absolute top-1/2 right-3 -translate-y-1/2 p-1"
+                  >
+                    <X className="size-4" />
+                  </button>
+                )}
+              </div>
+              {!kw && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-muted-foreground">热门：</span>
+                  {HOT_KEYWORDS.map((h) => (
+                    <button
+                      key={h}
+                      onClick={() => setKeyword(h)}
+                      className="hover:bg-accent rounded-full border px-2.5 py-1 transition-colors"
+                    >
+                      {h}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          {showTabs && (
+            <div className="flex items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <Categories
+                  items={[{ id: 0, name: "全部", count: total }, ...orderedCats]}
+                  value={cat}
+                  expanded={expanded}
+                  onChange={setCat}
+                />
+              </div>
+              <button
+                onClick={() => setExpanded((v) => !v)}
+                className="text-muted-foreground hover:text-foreground flex shrink-0 items-center gap-0.5 pt-1.5 text-xs whitespace-nowrap"
+              >
+                {expanded ? <>收起<ChevronUp className="size-3.5" /></> : <>全部分类<ChevronDown className="size-3.5" /></>}
+              </button>
             </div>
+          )}
+
+          {(kw.trim() || cat !== 0) && !loading && (
+            <p className="text-muted-foreground text-xs">
+              {kw.trim() && <>搜「{kw.trim()}」</>}
+              {cat !== 0 && <>在「{catName.get(cat)}」分类</>}
+              共找到 <span className="text-foreground font-medium">{products.length}</span> 件
+              {kw.trim() && cat !== 0 && products.length === 0 && (
+                <>
+                  ，试试
+                  <button className="text-primary underline" onClick={() => setCat(0)}>在全部分类里搜</button>
+                </>
+              )}
+              <button
+                className="text-primary ml-2 underline"
+                onClick={() => {
+                  setKeyword("");
+                  setCat(0);
+                }}
+              >
+                清除筛选
+              </button>
+            </p>
           )}
         </div>
       )}
+
       {loading ? (
         <div className={gridCls}>{Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className={p.cardStyle === "list" ? "h-24" : "h-64"} />)}</div>
       ) : products.length === 0 ? (
-        <Empty>暂无商品</Empty>
+        <div className="space-y-4">
+          <div className="rounded-xl border border-dashed px-4 py-10 text-center">
+            <p className="font-medium">没找到「{kw.trim()}」相关商品</p>
+            <p className="text-muted-foreground mt-1 text-sm">换个关键词试试，或点下面热门词看看</p>
+            <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+              {HOT_KEYWORDS.map((h) => (
+                <button key={h} onClick={() => setKeyword(h)} className="hover:bg-accent rounded-full border px-3 py-1 text-sm transition-colors">
+                  {h}
+                </button>
+              ))}
+            </div>
+          </div>
+          {hotProducts.length > 0 && (
+            <>
+              <h3 className="font-medium">热门推荐</h3>
+              <div className={gridCls}>{hotProducts.map((x) => <ProductItem key={x.id} p={x} theme={theme} layout={p} />)}</div>
+            </>
+          )}
+        </div>
       ) : (
         <div className={gridCls}>{products.map((x) => <ProductItem key={x.id} p={x} theme={theme} layout={p} />)}</div>
       )}
@@ -233,24 +420,37 @@ function ProductsBlock({ p, theme, catalog, loading }: { p: ProductsProps; theme
   );
 }
 
-function Categories({ style, items, value, onChange }: { style: ProductsProps["categoryStyle"]; items: { id: number; name: string }[]; value: number; onChange: (id: number) => void }) {
-  if (style === "tabs")
-    return (
-      <div className="flex flex-wrap gap-x-6 gap-y-2 border-b">
-        {items.map((c) => (
-          <button key={c.id} onClick={() => onChange(c.id)}
-            className={cn("-mb-px border-b-2 pb-2 text-sm transition-colors", value === c.id ? "border-primary text-foreground font-medium" : "text-muted-foreground hover:text-foreground border-transparent")}>
-            {c.name}
-          </button>
-        ))}
-      </div>
-    );
+function Categories({
+  items,
+  value,
+  expanded,
+  onChange,
+}: {
+  items: { id: number; name: string; count: number }[];
+  value: number;
+  expanded: boolean;
+  onChange: (id: number) => void;
+}) {
   return (
-    <div className="flex flex-wrap gap-2">
+    <div
+      className={cn(
+        "gap-2 pb-1",
+        expanded
+          ? "flex flex-wrap"
+          : "flex overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+      )}
+    >
       {items.map((c) => (
-        <button key={c.id} onClick={() => onChange(c.id)}
-          className={cn("rounded-full border px-4 py-1.5 text-sm transition-colors", value === c.id ? "bg-primary text-primary-foreground border-primary" : "hover:bg-accent")}>
+        <button
+          key={c.id}
+          onClick={() => onChange(c.id)}
+          className={cn(
+            "shrink-0 rounded-full border px-3.5 py-1.5 text-sm whitespace-nowrap transition-colors",
+            value === c.id ? "bg-primary text-primary-foreground border-primary" : "hover:bg-accent",
+          )}
+        >
           {c.name}
+          <span className={cn("ml-1 text-xs", value === c.id ? "opacity-80" : "text-muted-foreground")}>{c.count}</span>
         </button>
       ))}
     </div>
