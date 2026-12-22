@@ -110,11 +110,17 @@ export async function syncSource(platform: Platform, src: SourceRow) {
        VALUES (?,?,?,?,?,?,0,'upstream',?,?,?,0,1,?,?)`,
       [cat.id, it.name, it.summary, it.description, cat.icon || "", manual ?? markupPrice(src, it.cost), minQty, it.max_qty, it.input_label, ts, ts],
     );
-    await db.run(
-      `INSERT INTO upstream_bindings (product_id, option_id, source_id, ref, name, meta, cost, stock, priority, auto_price, enabled, available, updated_at)
-       VALUES (?,0,?,?,?,?,?,?,0,1,1,?,?)`,
-      [r.lastId, src.id, it.ref, it.name, JSON.stringify(it.meta), it.cost, it.stock, manual != null ? 0 : 1, it.available ? 1 : 0, ts],
-    );
+    try {
+      await db.run(
+        `INSERT INTO upstream_bindings (product_id, option_id, source_id, ref, name, meta, cost, stock, priority, auto_price, enabled, available, updated_at)
+         VALUES (?,0,?,?,?,?,?,?,0,?,1,?,?)`,
+        [r.lastId, src.id, it.ref, it.name, JSON.stringify(it.meta), it.cost, it.stock, manual != null ? 0 : 1, it.available ? 1 : 0, ts],
+      );
+    } catch (e) {
+      // 绑定写失败必须回滚刚建的商品，否则下一轮同步会把同一新品再导入一遍，孤儿商品无限累积
+      await db.run(`DELETE FROM products WHERE id=?`, [r.lastId]).catch(() => {});
+      throw e;
+    }
     imported++;
   }
   let balance = src.balance;
